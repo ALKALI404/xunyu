@@ -655,6 +655,21 @@ function warnDuplicateTitles() {
   } catch { return 0; }
 }
 
+/** UG-094：new 落盘状态（纯函数，便于单测）——必须同时写 lastWho */
+export function applyNewState(st, { who, handoff, sessionId, oldSessionId = null } = {}) {
+  const next = { ...(st || {}) };
+  next.lastWho = normalizeWho(who);           // 与 prepare 写入口径一致
+  next.lastHandoff = handoff;
+  next.newSessionId = sessionId;
+  if (oldSessionId) {
+    next.oldSessionId = oldSessionId;
+    if (!(next.pendingArchive ?? []).some((p) => p.sessionId === oldSessionId)) {
+      next.pendingArchive = [...(next.pendingArchive ?? []), { sessionId: oldSessionId, title: '', at: new Date().toISOString() }];
+    }
+  }
+  return next;
+}
+
 async function cmdNew(argv) {
   warnPrefixCollisions();
   warnDuplicateTitles();
@@ -783,15 +798,7 @@ async function cmdNew(argv) {
 
   const st = loadState();
   if (!rehearsal) {
-    st.lastHandoff = handoff;
-    st.newSessionId = sessionId;
-    if (oldSessionId) {
-      st.oldSessionId = oldSessionId;
-      if (!(st.pendingArchive ?? []).some((p) => p.sessionId === oldSessionId)) {
-        st.pendingArchive = [...(st.pendingArchive ?? []), { sessionId: oldSessionId, title: '', at: new Date().toISOString() }];
-      }
-    }
-    saveState(st);
+    saveState(applyNewState(st, { who, handoff, sessionId, oldSessionId }));
   }
 
   printArchiveReminder(st);

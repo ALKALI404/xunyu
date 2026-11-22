@@ -50,8 +50,17 @@ function walk(from, to, include) {
   }
 }
 
-fs.rmSync(TARGET, { recursive: true, force: true });
-fs.mkdirSync(TARGET, { recursive: true });
+// 2026-11-22 修：以前这里 rmSync 整个 TARGET，把 .git 一起铲了 —— 结果每周同步都变成"新仓库"。
+// 现在只清内容，保住 .git（以及在根目录的 .gitignore / README 由下面重写）。
+const KEEP_AT_ROOT = new Set(['.git']);
+if (fs.existsSync(TARGET)) {
+  for (const e of fs.readdirSync(TARGET)) {
+    if (KEEP_AT_ROOT.has(e)) continue;
+    fs.rmSync(path.join(TARGET, e), { recursive: true, force: true });
+  }
+} else {
+  fs.mkdirSync(TARGET, { recursive: true });
+}
 
 for (const s of SOURCES) {
   if (!fs.existsSync(s.from)) { console.log('跳过（不存在）:', s.from); continue; }

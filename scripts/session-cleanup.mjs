@@ -36,7 +36,8 @@ for (const arr of Object.values(roster)) {
 }
 
 const { NodeApiClient, unwrap } = await import('file:///' + BRIDGE + '/src/dsh-client.js');
-const api = new NodeApiClient('http://127.0.0.1:53389', undefined, { token: '', tokenExplicit: false, header: 'authorization', prefix: 'Bearer', allowRemote: false });
+const { resolveDshBase } = await import('./dsh-base.mjs');
+const api = new NodeApiClient(resolveDshBase().url, undefined, { token: '', tokenExplicit: false, header: 'authorization', prefix: 'Bearer', allowRemote: false });
 const list = unwrap(await api.sessions.list({}), 's');
 
 const rows = (list.items ?? []).map((x) => ({

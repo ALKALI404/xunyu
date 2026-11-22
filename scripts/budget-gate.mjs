@@ -137,8 +137,8 @@ function postMail(to, body, level = '通知') {
 }
 
 /** 执行动作：soft 告警 / hard 锁 + 告警；同一级别一天只发一次 */
-export function budgetAct({ now = Date.now(), spentOverride = null, dry = false, mailFn = null, quiet = false } = {}) {
-  const g = budgetGate({ now, spentOverride });
+export function budgetAct({ now = Date.now(), spentOverride = null, dry = false, mailFn = null, quiet = false, enforce = undefined } = {}) {
+  const g = budgetGate({ now, spentOverride, ...(enforce === undefined ? {} : { enforceOverride: enforce }) });
   const actions = [];
   const alerts = readAlerts();
   const already = (lv) => alerts.some((a) => a.day === g.day && a.level === lv);
@@ -147,6 +147,8 @@ export function budgetAct({ now = Date.now(), spentOverride = null, dry = false,
     appendAlert({ at: now, day: g.day, level: 'expired', lockDay: g.lockDay, note: '跨天的锁自动失效' });
     actions.push({ type: 'expired', lockDay: g.lockDay });
   }
+  // UG-092：enforce=0（闸门关着）时只做跨天 expired 清理，不写锁、不发信
+  if (!g.enforced) return { gate: g, actions: [], dry };
   const mail = (to, body, lv) => (dry ? null : (mailFn ?? postMail)(to, body, lv));
 
   if (g.level === 'soft' && !already('soft')) {

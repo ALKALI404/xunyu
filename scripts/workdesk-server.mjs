@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile as execFileCb } from 'node:child_process';
+import { execFile as execFileCb, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   WORKLIST_FILE, replay as replayWorklist, summary as worklistSummary, byTarget as worklistByTarget,
@@ -681,6 +681,43 @@ function sessionHealth(sessions) {
   add('queue', brokenQueue.length ? 'bad' : 'ok', '台账可派性',
     brokenQueue.length ? `${brokenQueue.length} 条 queued 派不出去：${brokenQueue.map((b) => `${b.ticket}→工号${b.target}（${b.reason}）`).join('；')}`
       : '排队中的活目标都健在');
+  // 2026-11-09 主人要求：验收（01 复核）也要进自检，卡单不能靠人盯。
+  // 判据：台账里最新状态还是 submitted 的票，按提交时间算「卡了多久」。
+  {
+    const now = Date.now();
+    const WARN_MS = 45 * 60 * 1000;      // 45 分钟没动静 = 提醒
+    const BAD_MS = 3 * 60 * 60 * 1000;   // 3 小时 = 红
+    let stuck = [];
+    try {
+      const all = replayWorklist();
+      const list = Array.isArray(all) ? all : (all?.items ?? all?.tasks ?? []);
+      stuck = list
+        .filter((x) => String(x.state) === 'submitted')
+        .map((x) => ({
+          ticket: x.ticket || x.id,
+          target: x.target || '',
+          title: String(x.title || '').slice(0, 28),
+          ms: now - Number(x.submittedAt || x.t || 0),
+        }))
+        .filter((x) => x.ms > 0)
+        .sort((a, b) => b.ms - a.ms);
+    } catch (e) {
+      stuck = [];
+      add('review', 'warn', '待验收', '台账读不出来：' + String(e && e.message || e).slice(0, 80));
+    }
+    if (stuck.length) {
+      const worst = stuck[0];
+      const level = worst.ms >= BAD_MS ? 'bad' : (stuck.some((x) => x.ms >= WARN_MS) ? 'warn' : 'ok');
+      const fmt = (ms) => (ms >= 3600000 ? (ms / 3600000).toFixed(1) + ' 小时' : Math.max(1, Math.round(ms / 60000)) + ' 分钟');
+      add('review', level, '待验收（01）',
+        `${stuck.length} 张票在等验收，最久 ${worst.ticket} 卡了 ${fmt(worst.ms)}：`
+        + stuck.slice(0, 6).map((x) => `${x.ticket}${x.target ? '→' + x.target : ''}（${fmt(x.ms)}）`).join('、')
+        + (stuck.length > 6 ? ` 等 ${stuck.length} 张` : ''));
+    } else {
+      add('review', 'ok', '待验收（01）', '没有卡着的待验收票');
+    }
+  }
+
   add('orphan', orphans.length ? 'warn' : 'ok', '名册外会话',
     orphans.length ? `${orphans.length} 个工号会话不在名册里：${orphans.map((r) => `工号${r.no} ${r.short}`).join('、')}（名册归 00，检测只报不修）`
       : '没有游离的工号会话');
@@ -1654,6 +1691,27 @@ async function handle(req, res) {
   }
 
   // W-028：会话检测（只读；?refresh=1 强制重采样投影，?reconcile=1 顺带跑一次 token-report 对账）
+  // 2026-11-11 主人要求：查每个会话加载了哪些插件/skill、哪些在用，不用的可关
+  if (req.method === 'GET' && route === '/api/tool-inventory') {
+    try {
+      const days = Number(url.searchParams.get('days') || 7) || 7;
+      const out = execFileSync(process.execPath, [path.join(WORKSPACE, 'scripts', 'tool-inventory.mjs'), '--days', String(days), '--json'], { encoding: 'utf8', timeout: 180000, maxBuffer: 64 * 1024 * 1024 });
+      return sendJson(res, 200, JSON.parse(out.replace(/^\uFEFF/, '').trim()));
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: 'inventory-failed', message: String((e && e.message) || e).slice(0, 200) });
+    }
+  }
+
+  if (req.method === 'POST' && route === '/api/tool-request') {
+    let body;
+    try { body = JSON.parse((await readBody(req, 16 * 1024)).toString('utf8').replace(/^\uFEFF/, '')); } catch { return sendJson(res, 400, { ok: false, error: 'bad-json' }); }
+    const want = String(body.want || '').trim();
+    const why = String(body.why || '').trim();
+    if (!want || !why) return sendJson(res, 400, { ok: false, error: 'bad-args', message: '要 want 和 why' });
+    fs.appendFileSync(path.join(WORKSPACE, 'state', 'tool-requests.jsonl'), JSON.stringify({ at: new Date().toISOString(), want, why, from: String(body.from || '') }) + '\n', 'utf8');
+    return sendJson(res, 200, { ok: true, saved: true });
+  }
+
   if (req.method === 'GET' && route === '/api/sessions-health') {
     const health = sessionHealth(sessions);
     const attribution = await attributionState(health, { reconcile: url.searchParams.get('reconcile') === '1' });
@@ -2366,6 +2424,21 @@ ${shellTokenCss()}
       <div id="diagChecks"><div class="empty">读取中…</div></div>
     </section>
     <section class="card">
+      <div class="hgroup">插件与技能
+        <span class="count" id="tinvAt"></span>
+        <button class="btn" id="tinvReload">重跑统计</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin:0 0 8px">统计近 7 天会话日志：谁被调过、调了几次。近 7 天 0 调用的会标 ⛔ —— 关掉能省每轮输入 token（每个 MCP 工具定义都算进上下文）。</div>
+      <div id="tinvBox"><div class="empty">展开诊断页自动统计…</div></div>
+      <div class="hgroup" style="margin-top:14px">申请新工具 / 技能</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <input id="tinvWant" placeholder="要什么（例：pdf-merge）" style="flex:1;min-width:170px">
+        <input id="tinvWhy" placeholder="为什么（例：每次都手搓 python）" style="flex:2;min-width:210px">
+        <button class="btn" id="tinvSend">提交申请</button>
+      </div>
+      <div class="muted" id="tinvMsg" style="font-size:12px;margin-top:6px"></div>
+    </section>
+    <section class="card">
       <div class="hgroup">日志
         <select id="logSrc"><option value="kernel">内核</option><option value="bridge">桥</option><option value="services">服务</option></select>
         <input id="logKw" placeholder="关键字过滤" style="width:180px">
@@ -2977,7 +3050,7 @@ document.getElementById('send-btn').addEventListener('click',async function(){
 //   demo  —— ?supdemo=1：纯演示数据，只为把结构/交互拍给人看，页头红字标着
 const SUP_SV=[
   {id:'workdesk', name:'工作台',  port:9340, expect:1, urls:['http://127.0.0.1:9340/api/health'], log:'logs/workdesk.out.log', self:1},
-  {id:'winproxy', name:'窗口反代', port:9342, expect:1, urls:['http://127.1.1.4:9342/','http://127.0.0.1:9342/'], log:'serve.mjs（窗口页预览）'},
+  // 2026-11-09：窗口反代（9342，tmp\workdesk-v2 的预览服务）与临时考场（9352）都是临时产物，已从注册表删除，这里不再检查。
   {id:'insurance',name:'保险',    port:9343, expect:1, urls:['http://127.9.1.1:9343/','http://127.0.0.1:9343/'], log:'logs/insurance*.log'},
   {id:'qqbridge', name:'QQ 桥',   port:3100, expect:1, urls:['http://127.0.0.1:3100/'], log:'logs/bridge*.log'},
   {id:'study',    name:'学习区',  port:9350, expect:1, urls:['http://127.1.1.3:9350/health','http://127.0.0.1:9350/health'], log:'logs/study*.log'},
@@ -3434,6 +3507,45 @@ async function supConsole(force){
     supRenderBrain();
   }finally{CON.busy=false}
 }
+
+// ── 插件与技能清单（2026-11-11）─────────────────────────────
+let tinvData=null;
+function tinvRow(r){
+  const dim=r.suggestDisable?'opacity:.55;':'';
+  return '<tr style="'+dim+'"><td>'+(r.suggestDisable?'⛔ ':'✓ ')+esc(r.id)+'</td><td style="text-align:right">'+r.calls+'</td><td>'+(r.suggestDisable?'建议关':'在用')+'</td></tr>';
+}
+function renderTinv(d){
+  tinvData=d;
+  const box=document.getElementById('tinvBox'); if(!box)return;
+  const at=document.getElementById('tinvAt'); if(at)at.textContent='近 '+d.days+' 天 · '+d.scannedSessions+' 个会话';
+  const usedSkills=d.skills.filter(s=>s.calls>0);
+  let html='';
+  html+='<div style="font-size:13px;margin-bottom:4px"><b>MCP server</b>（'+d.servers.length+' 个，零调用 '+d.idleServers.length+' 个）</div>';
+  html+='<table class="tbl"><tr><th>名称</th><th style="text-align:right">调用</th><th>状态</th></tr>'+d.servers.map(tinvRow).join('')+'</table>';
+  html+='<div style="font-size:13px;margin:12px 0 4px"><b>skills</b>（装了 '+d.skills.length+' 套，用过 '+usedSkills.length+' 套，零调用 '+d.idleSkills.length+' 套）</div>';
+  html+='<table class="tbl"><tr><th>名称</th><th style="text-align:right">调用</th><th>状态</th></tr>'+(usedSkills.map(tinvRow).join('')||'<tr><td colspan="3" class="muted">近 '+d.days+' 天没有 skill 被调用</td></tr>')+'</table>';
+  if(d.idleSkills.length) html+='<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px">零调用的 '+d.idleSkills.length+' 套（点开）</summary><div class="muted" style="font-size:12px;margin-top:6px">'+d.idleSkills.map(esc).join('、')+'</div></details>';
+  html+='<div class="muted" style="font-size:12px;margin-top:10px">关掉的办法：MCP 在 profile 的 cordis.patch.yml 里删/禁用；skill 把 ~/.dsh/skills/&lt;名字&gt; 移走。改完重启 DSH。</div>';
+  box.innerHTML=html;
+}
+async function loadTinv(){
+  const box=document.getElementById('tinvBox'); if(box)box.innerHTML='<div class="empty">统计中…（首次约 10 秒）</div>';
+  try{ renderTinv(await j('/api/tool-inventory')); }
+  catch(e){ if(box)box.innerHTML='<div class="empty">统计失败：'+esc(String(e.message||e))+'</div>'; }
+}
+document.getElementById('tinvReload')?.addEventListener('click',loadTinv);
+document.getElementById('tinvSend')?.addEventListener('click',async()=>{
+  const want=document.getElementById('tinvWant').value.trim();
+  const why=document.getElementById('tinvWhy').value.trim();
+  const msg=document.getElementById('tinvMsg');
+  if(!want||!why){ if(msg)msg.textContent='两栏都要填'; return; }
+  try{
+    const r=await fetch('/api/tool-request',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({want,why,from:'workdesk'})});
+    const d=await r.json();
+    if(msg)msg.textContent=d.ok?'已提交，等主人批':'提交失败：'+(d.error||'');
+    if(d.ok){ document.getElementById('tinvWant').value=''; document.getElementById('tinvWhy').value=''; }
+  }catch(e){ if(msg)msg.textContent='提交失败：'+String(e.message||e); }
+});
 
 // ── WS-030 诊断 / 设置 / 桥接（数据全部来自后端，页面只渲染）──────────────
 const DGV={sel:null,set:null,cli:null,

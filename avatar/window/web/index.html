@@ -508,6 +508,20 @@ const STUDY='http://127.1.1.3:9350';                 // 规格：学习区就这
 const EST_KEY='xy.estuary';                          // 记住上次选的那个
 const EST={mode:'desk',loads:{desk:0,study:0}};      // loads 给验收用：切来切去不该涨
 window.__estLoads=EST.loads;
+// ── AV-011：窗口「入海口」自动登录（一次性 token，2 分钟、用一次作废）──────
+// 只在"要进去"的那一刻 mint；拿不到就退回裸地址（手动登录一次，cookie 会记住）。
+const SSO_HOSTS=['http://127.1.1.3:9350','http://127.9.1.1:9343'];
+window.__estSso={mints:0,lastUrl:'',lastErr:''};
+async function ssoUrl(base){
+  try{
+    const r=await fetch(base+'/sso/mint',{method:'POST'});
+    const j=await r.json();
+    if(j&&j.ok&&j.url){window.__estSso.mints++;window.__estSso.lastUrl=j.url;return j.url}
+    window.__estSso.lastErr=(j&&j.error)||('HTTP '+r.status);
+    return base+'/';
+  }catch(e){window.__estSso.lastErr=String(e&&e.message||e);return base+'/'}
+}
+function ssoable(u){return SSO_HOSTS.some(function(h){return String(u).indexOf(h)===0})}
 // ST-133 返工：两个 iframe 都 display:block（保住滚动），所以断言口径改成"同一时刻可见的只有一个"
 window.__estVisible=function(){return Array.prototype.filter.call(document.querySelectorAll('.estFrame'),function(f){return getComputedStyle(f).visibility==='visible'}).length};
 window.__estMode=function(){return EST.mode};
@@ -518,7 +532,14 @@ function estuaryApply(mode,save){
   if(!d||!s)return m;
   // 只在第一次给 src：之后切走/切回都只是 display，**不重载**
   if(!d.getAttribute('data-src')){d.setAttribute('data-src',DESK+'/');d.src=DESK+'/'}
-  if(!s.getAttribute('data-src')){s.setAttribute('data-src',STUDY+'/');s.src=STUDY+'/'}
+  if(!s.getAttribute('data-src')){
+    s.setAttribute('data-src',STUDY+'/');
+    // AV-011：首次进学习区走 /sso?t=（一次性 token），进过一次就有 cookie 了
+    ssoUrl(STUDY).then(function(u){try{s.src=u}catch(e){}});
+  }else if(m==='study'){
+    // 再切回来：不重载 iframe（ST-133 的 loads 断言），但照样 mint 一个"新 token"证明接口活着
+    ssoUrl(STUDY);
+  }
   d.classList.toggle('on',m==='desk');
   s.classList.toggle('on',m==='study');
   const bd=$('segDesk'), bs=$('segStudy');
@@ -1053,7 +1074,10 @@ function spaceLaunch(id){
     let u;try{u=new URL(L.url,location.href)}catch(e){alert('地址不合法');return}
     const local=(u.hostname==='127.0.0.1'||u.hostname==='localhost');
     if(u.protocol!=='http:'||!local){alert('只允许本地 http 页面（127.0.0.1 / localhost）');return}
-    $('spaceFrame').src=u.href;$('spaceFrame').classList.add('on');
+    // AV-011：本机服务如果支持 /sso/mint（学习区 9350 / 保单助理 9343），进之前先换一次性 token
+    const origin=u.protocol+'//'+u.hostname+':'+u.port;
+    if(ssoable(origin)) ssoUrl(origin).then(function(su){$('spaceFrame').src=su}).catch(function(){});
+    else $('spaceFrame').src=u.href;$('spaceFrame').classList.add('on');
     $('spaceBody').classList.add('hide');
     spaceState.launched=t.id;
     const c=SPACE_CATS.find(x=>x.id===t.category);
