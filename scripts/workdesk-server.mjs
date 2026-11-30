@@ -15,6 +15,7 @@ import { readJson as readJsonIo } from './json-io.mjs';
 //   GET  /api/agents    谁在干什么（workingActivity.line）+ 忙闲 + 空闲时长
 //   GET  /api/tasks     state\tasks\*.md 里没有对应交付的活
 //   GET  /api/worklist  任务台账（回放后的当前状态）+ 待验收 + unlinked 交付
+//   GET  /api/workflow  工作流可视化：工位墙 + 技能库 + 时间线 + 项目脉络（聚合在 workflow-data.mjs）
 //   GET  /api/mail      邮件池 + 各 agent 未读
 //   POST /api/dispatch  {id, confirm}  ← 唯一花钱；只许 queued + 目标空闲；配额 20/日
 //   POST /api/accept    {id, note}     ← 待验收 → done
@@ -1541,7 +1542,7 @@ async function handle(req, res) {
     sendJson(res, 200, schedulerStatus());
     return;
   }
-  const sessions = (route === '/api/agents' || route === '/api/worklist' || route === '/api/dispatch' || route === '/api/sessions-health')
+  const sessions = (route === '/api/agents' || route === '/api/worklist' || route === '/api/dispatch' || route === '/api/sessions-health' || route === '/api/workflow')
     ? await listSessions({ force: url.searchParams.get('refresh') === '1' })
     : await listSessions();
 
@@ -1609,6 +1610,38 @@ async function handle(req, res) {
 
   if (req.method === 'GET' && route === '/api/projects') {
     sendJson(res, 200, { tool: 'workdesk', version: VERSION, ...projectsState() });
+    return;
+  }
+
+  // ── /api/workflow：工作流可视化（方案 2026-11-23）──────────────────────────
+  // 四份散数据（会话投影 / 台账与票 / 技能库 / docs 目标）在这一处拼成一份 JSON。
+  // 聚合逻辑全在 workflow-data.mjs —— 本文件不重复实现任何一遍。
+  // 只读、零 token；30 秒缓存，刷新页面打的是缓存。?refresh=1 强刷，?all=1 看全量。
+  if (req.method === 'GET' && route === '/api/workflow') {
+    try {
+      const mod = await import('./workflow-data.mjs');
+      const limitArg = Number(url.searchParams.get('timeline') ?? 0);
+      // 会话用上面已经取好的那一份（与 /api/agents 同一条路径、同一个缓存），
+      // 不在这里再开一条到 DSH 的连接 —— 开了会超时（2026-11-23 实测）。
+      let sess = sessions;
+      for (let i = 0; i < 2 && !(sess.items ?? []).length && sess.error; i++) {
+        // 工作台刚重启时 RPC 是冷的，第一次常常 2.5 秒超时。等一拍重来，最多两次，
+        // 别让主人刷新页面看到的是一堵空墙。
+        await new Promise((r) => setTimeout(r, 900));
+        sess = await listSessions({ force: true });
+      }
+      const data = await mod.buildWorkflowData({
+        window: url.searchParams.get('window') ?? '24h',
+        includeAll: url.searchParams.get('all') === '1',
+        timelineLimit: Number.isFinite(limitArg) && limitArg > 0 ? limitArg : 200,
+        sessions: sess.items ?? [],
+        sessionsError: sess.error || null,
+        sessionsBase: rpc?.url ?? null
+      });
+      sendJson(res, 200, { ...data, tool: 'workdesk', version: VERSION });
+    } catch (error) {
+      sendJson(res, 500, { ok: false, tool: 'workflow-data', version: VERSION, error: String(error?.message ?? error) });
+    }
     return;
   }
 
@@ -1958,7 +1991,7 @@ async function handle(req, res) {
   }
 
   if (req.method !== 'GET') { sendJson(res, 405, { ok: false, error: '只支持 GET，花钱的只有 POST /api/dispatch' }); return; }
-  sendJson(res, 404, { ok: false, error: '只有 /、/api/agents、/api/tasks、/api/worklist、/api/mail、/api/send、/api/health、/api/health/components；POST /api/dispatch|accept|reject|send' });
+  sendJson(res, 404, { ok: false, error: '只有 /、/api/agents、/api/tasks、/api/worklist、/api/workflow、/api/mail、/api/send、/api/health、/api/health/components；POST /api/dispatch|accept|reject|send' });
 }
 
 // ── WS-009：窗口壳令牌同源 ──────────────────────────────────────────────────
@@ -2330,7 +2363,56 @@ ${shellTokenCss()}
           --l2-bg:#1B232C;--l2-line:#2C3946;--l2-shadow:none;--xg-glass-border:rgba(255,255,255,.10)}
     html:not([data-glass="1"]){--l1-bg:#1B232C;--l1-blur:0px;--l1-sat:100%;--glass-shadow:none}
     body{background:linear-gradient(160deg,var(--l0-a) 0%,var(--l0-b) 100%)}
+  }
+  /* 注（2026-11-23）：上面这个 @media (prefers-color-scheme: dark) 原本少一个闭合括号，
+     一直靠样式表末尾兜着。它原来是最后一段，所以没露馅；但只要往后追加任何规则，
+     都会被吞进「暗色主题」里 —— 白天打开就整块不生效（工作流页第一次上线就踩了这个）。
+     这里把括号补齐，后面的规则才真正属于全局。 */
+
+  /* ── 工作流可视化（2026-11-23）：工位墙 / 技能库 / 时间线 / 项目脉络 ── */
+  .wf-sub{display:flex;gap:6px;align-items:center;margin:8px 0 12px;flex-wrap:wrap}
+  .wf-btn{background:var(--panel2);border:1px solid var(--line);color:var(--dim);border-radius:7px;padding:5px 11px;font-size:12.5px;cursor:pointer}
+  .wf-btn.on{background:var(--purple);border-color:var(--purple);color:#fff}
+  .wf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(288px,1fr));gap:10px}
+  .wf-card{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line);border-radius:9px;padding:10px 12px;min-width:0}
+  .wf-card.live{border-left-color:var(--ok)}
+  .wf-card.warn{border-left-color:var(--warn)}
+  .wf-card.bad{border-left-color:var(--bad)}
+  .wf-card.off{border-left-color:var(--weak);opacity:.85}
+  .wf-hd{display:flex;align-items:baseline;gap:6px;margin-bottom:5px;min-width:0}
+  .wf-no{font-weight:700;color:var(--purple);font-size:13px;flex:none}
+  .wf-title{font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .wf-line{font-size:12.5px;color:var(--dim);margin:3px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .wf-line b{color:var(--fg);font-weight:600}
+  .wf-bar{display:inline-block;width:80px;height:7px;background:var(--panel2);border-radius:4px;overflow:hidden;vertical-align:middle;margin:0 6px}
+  .wf-bar i{display:block;height:100%}
+  .wf-bar i.ok{background:var(--ok)} .wf-bar i.warn{background:var(--warn)} .wf-bar i.bad{background:var(--bad)}
+  .wf-sq{letter-spacing:1px;font-size:11px;color:var(--dim)}
+  .wf-foot{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--weak);margin-top:7px;border-top:1px dashed var(--line);padding-top:6px}
+  .wf-ticket{color:var(--purple);font-size:11.5px}
+  .wf-group{margin-bottom:16px}
+  .wf-gh{font-weight:600;font-size:13px;margin:0 0 8px;color:var(--dim)}
+  .wf-sk{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:0}
+  .wf-sk .n{font-weight:600;font-size:12.5px}
+  .wf-sk .d{font-size:11.5px;color:var(--dim);margin-top:3px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+  .wf-tl{display:flex;flex-direction:column;gap:2px}
+  .wf-row{display:grid;grid-template-columns:118px 34px 64px 78px 1fr;gap:8px;align-items:baseline;padding:5px 8px;border-radius:6px;font-size:12.5px}
+  .wf-row:nth-child(odd){background:var(--panel)}
+  .wf-row .t{color:var(--dim);font-variant-numeric:tabular-nums}
+  .wf-row .k{font-size:11px;padding:1px 6px;border-radius:4px;background:var(--panel2);color:var(--dim);text-align:center;justify-self:start}
+  .wf-row .k.done{background:var(--ok);color:#fff} .wf-row .k.deliv{background:var(--purple);color:#fff}
+  .wf-row .x{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .wf-cols{display:grid;grid-template-columns:1fr 1fr 1.15fr;gap:12px;align-items:start}
+  @media(max-width:980px){.wf-cols{grid-template-columns:1fr}}
+  .wf-col h3{font-size:12.5px;margin:0 0 8px;color:var(--dim);font-weight:600}
+  .wf-item{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:7px 9px;margin-bottom:7px;font-size:12.5px}
+  .wf-item .sub{font-size:11.5px;color:var(--weak);margin-top:3px;line-height:1.45}
+  .wf-state{font-size:11px;padding:1px 6px;border-radius:4px;margin-right:6px}
+  .wf-state.doing{background:var(--purple);color:#fff} .wf-state.done{background:var(--ok);color:#fff}
+  .wf-state.blocked{background:var(--bad);color:#fff} .wf-state.queued{background:var(--panel2);color:var(--dim)}
+  .wf-bounds{margin-top:16px;font-size:11.5px;color:var(--weak);line-height:1.65}
 </style>
+
 </head>
 <body>
 <header>
@@ -2345,6 +2427,7 @@ ${shellTokenCss()}
     <button class="tab" data-view="blockers">卡点 <span class="badge zero" id="b-blockers">0</span></button>
     <button class="tab" data-view="unacked" title="派出去了、超过阈值还没有 accepted 回执的票（只在内存里算）">未回执 <span class="badge zero" id="b-unacked">0</span></button>
     <button class="tab" data-view="cost">花费</button>
+    <button class="tab" data-view="workflow" title="工位墙 / 技能库 / 时间线 / 项目脉络（2026-11-23）">工作流</button>
   </nav>
   <span class="grow"></span>
   <span class="meta" id="meta">连接中…</span>
@@ -2386,6 +2469,24 @@ ${shellTokenCss()}
   <div class="view" id="view-cost" hidden>
     <h2>今日花费 <span class="count" id="c-cost">今日 · 按归属</span></h2>
     <div id="cost"><div class="empty">读取中…</div></div>
+  </div>
+  <!-- 工作流可视化（方案 2026-11-23）：一屏看清谁在干什么、有哪些技能、做过什么、做到哪。
+       数据全部来自 /api/workflow，本页只画不算。 -->
+  <div class="view" id="view-workflow" hidden>
+    <h2>工作流 <span class="count" id="c-workflow">读取中…</span></h2>
+    <div class="wf-sub">
+      <button class="wf-btn on" data-wf="board">工位墙</button>
+      <button class="wf-btn" data-wf="skills">技能库</button>
+      <button class="wf-btn" data-wf="timeline">时间线</button>
+      <button class="wf-btn" data-wf="project">项目脉络</button>
+      <span class="grow"></span>
+      <button class="btn" id="wfRefresh" title="丢掉 30 秒缓存，重新聚合一次">刷新</button>
+    </div>
+    <div id="wf-board"><div class="empty">读取中…</div></div>
+    <div id="wf-skills" hidden></div>
+    <div id="wf-timeline" hidden></div>
+    <div id="wf-project" hidden></div>
+    <div class="wf-bounds" id="wf-bounds"></div>
   </div>
   <div class="view" id="view-dispatch" hidden>
     <h2>调度台 <span class="count" id="c-dispatch">读取中…</span></h2>
@@ -3811,6 +3912,7 @@ function setView(name){
   if(name==='diag')dgEnter();
   if(name==='settings')stEnter();
   if(name==='bridge')brEnter();
+  if(name==='workflow')wfEnter();
   if(name==='projects'){
     if(lastProjects)renderProjects(lastProjects);
     j('/api/projects').then(d=>{lastProjects=d;renderProjects(d)}).catch(e=>{const el=document.getElementById('pj-list');if(el)el.innerHTML='<div class="empty" style="color:var(--bad)">读不到项目：'+esc(e.message)+'</div>'});
@@ -3870,7 +3972,141 @@ async function tick(){
     document.getElementById('meta').textContent='更新 '+clock(Date.now())+(agents.error?' · 投影读不到':' · 零 token（除派发）');
   }catch(e){document.getElementById('meta').textContent='刷新失败：'+e.message}
 }
-const VIEWS=['projects','dispatch','diag','settings','bridge','board','blockers','unacked','cost'];
+// ── 工作流可视化（方案 2026-11-23）────────────────────────────────────────
+// 数据全在 /api/workflow（聚合逻辑在 workflow-data.mjs）；这里只画，不算。
+// 三条硬规矩：① 空就是空，写「—」不编；② 目标必须带来源；③ 边界说明常驻页脚。
+let wfData=null, wfPane='board', wfBusy=false, wfBound=false;
+function wfBind(){
+  if(wfBound)return; wfBound=true;
+  document.querySelectorAll('.wf-btn').forEach(function(b){b.addEventListener('click',function(){wfSetPane(b.dataset.wf)})});
+  var r=document.getElementById('wfRefresh');
+  if(r)r.addEventListener('click',function(){wfLoad(true)});
+}
+function wfEnter(){ wfBind(); if(wfData)wfRender(); else wfLoad(false); }
+async function wfLoad(force){
+  if(wfBusy)return;
+  wfBusy=true;
+  var box=document.getElementById('wf-'+wfPane);
+  if(box&&!wfData)box.innerHTML='<div class="empty">读取中…</div>';
+  try{ wfData=await j('/api/workflow'+(force?'?refresh=1':'')); }
+  catch(e){
+    if(box)box.innerHTML='<div class="empty" style="color:var(--bad)">读不到工作流：'+esc(e.message)+'</div>';
+    var cc=document.getElementById('c-workflow'); if(cc)cc.textContent='读取失败';
+    wfBusy=false; return;
+  }
+  wfBusy=false;
+  wfRender();
+}
+function wfSetPane(name){
+  wfPane=name;
+  document.querySelectorAll('.wf-btn').forEach(function(b){b.classList.toggle('on',b.dataset.wf===name)});
+  ['board','skills','timeline','project'].forEach(function(k){
+    var el=document.getElementById('wf-'+k); if(el)el.hidden=(k!==name);
+  });
+  wfRender();
+}
+function wfRender(){
+  var d=wfData; if(!d)return;
+  var c=d.counts||{};
+  var cc=document.getElementById('c-workflow');
+  if(cc)cc.textContent=(c.agents||0)+' 工位 · '+(c.live||0)+' 在跑 · '+(c.skills||0)+' 技能 · 时间线 '+(c.timelineTotal||0)+' 条';
+  if(wfPane==='board')wfBoard(d);
+  if(wfPane==='skills')wfSkills(d);
+  if(wfPane==='timeline')wfTimeline(d);
+  if(wfPane==='project')wfProject(d);
+  var b=document.getElementById('wf-bounds');
+  if(b)b.innerHTML=(d.ok?'':'<div style="color:var(--bad);margin-bottom:4px">数据不完整：'+esc(d.error||'')+'</div>')
+    +'边界：'+(d.bounds||[]).map(function(x){return esc(x)}).join(' · ');
+}
+function wfCard(a){
+  var st=(a.context&&a.context.state)||'unknown';
+  var cls=a.live?'live':(st==='red'?'bad':(st==='yellow'?'warn':(a.running?'live':'off')));
+  var pct=(a.context&&a.context.percent);
+  var dot=a.live?'<span style="color:var(--ok)">●</span> 在跑'
+    :(a.running?'<span style="color:var(--warn)">◉</span> 载入'
+    :'<span style="color:var(--weak)">○</span> 闲置');
+  var barCls=st==='red'?'bad':(st==='yellow'?'warn':'ok');
+  var bar=(pct==null)?'':'<span class="wf-bar"><i class="'+barCls+'" style="width:'+Math.max(0,Math.min(100,pct))+'%"></i></span>'+pct+'%';
+  var todos='';
+  if(a.todos&&a.todos.total){
+    var n=Math.min(8,a.todos.total), sq='';
+    for(var i=0;i<n;i++)sq+=(i<a.todos.done?'■':'□');
+    todos='<div class="wf-line">待办 <b>'+a.todos.done+'/'+a.todos.total+'</b> <span class="wf-sq">'+sq+'</span></div>';
+  }
+  return '<div class="wf-card '+cls+'">'
+    +'<div class="wf-hd"><span class="wf-no">'+(a.no?esc(a.no):'—')+'</span><span class="wf-title" title="'+esc(a.title)+'">'+esc(a.title)+'</span></div>'
+    +'<div class="wf-line">'+dot+(bar?(' '+bar):'')+(a.role?(' · '+esc(a.role)):'')+'</div>'
+    +(a.goal?'<div class="wf-line" title="'+esc(a.goal)+'">目标：<b>'+esc(a.goal)+'</b></div>':'')
+    +(a.doingText?'<div class="wf-line" title="'+esc(a.doingText)+'">正在：'+esc(a.doingText)+'</div>':'')
+    +todos
+    +'<div class="wf-foot"><span>上次动 '+esc(a.idleText||'—')+'</span>'
+    +(a.ticket?'<span class="wf-ticket">票 '+esc(a.ticket.ticket||'')+'</span>':'<span></span>')
+    +'</div></div>';
+}
+function wfBoard(d){
+  var el=document.getElementById('wf-board'); if(!el)return;
+  var list=d.agents||[];
+  if(!list.length){el.innerHTML='<div class="empty">没有在跑或最近动过的工位。要看全量：/api/workflow?all=1</div>';return}
+  el.innerHTML='<div class="wf-grid">'+list.map(wfCard).join('')+'</div>';
+}
+function wfSkills(d){
+  var el=document.getElementById('wf-skills'); if(!el)return;
+  var list=d.skills||[];
+  if(!list.length){el.innerHTML='<div class="empty">读不到技能目录</div>';return}
+  var g={};
+  list.forEach(function(s){ (g[s.group]=g[s.group]||[]).push(s) });
+  el.innerHTML=Object.keys(g).sort().map(function(k){
+    return '<div class="wf-group"><div class="wf-gh">'+esc(k)+' <span class="count">'+g[k].length+'</span></div><div class="wf-grid">'
+      +g[k].map(function(s){
+        return '<div class="wf-sk"><div class="n">'+esc(s.name)+'</div><div class="d">'+esc(s.desc||'')+'</div>'
+          +(s.usedBy&&s.usedBy.length?('<div class="d">用过：'+esc(s.usedBy.slice(0,3).join('、'))+'</div>'):'')
+          +'</div>';
+      }).join('')
+      +'</div></div>';
+  }).join('');
+}
+function wfTimeline(d){
+  var el=document.getElementById('wf-timeline'); if(!el)return;
+  var rows=d.timeline||[];
+  if(!rows.length){el.innerHTML='<div class="empty">时间线是空的（台账与交付都没有事件）</div>';return}
+  el.innerHTML='<div class="wf-tl">'+rows.map(function(t){
+    var kc=(t.kind==='交付'||t.state==='submitted')?'deliv':(t.state==='done'?'done':'');
+    return '<div class="wf-row"><span class="t">'+esc(t.atLocal||'')+'</span>'
+      +'<span class="wf-no">'+esc(t.agent||'—')+'</span>'
+      +'<span class="k '+kc+'">'+esc(t.kind||'')+'</span>'
+      +'<span class="wf-ticket">'+esc(t.ticket||'')+'</span>'
+      +'<span class="x" title="'+esc(t.text||'')+'">'+esc(t.text||'')+'</span></div>';
+  }).join('')+'</div>';
+}
+function wfProject(d){
+  var el=document.getElementById('wf-project'); if(!el)return;
+  var p=d.project||{}, g=p.goal||{};
+  var left='<div class="wf-col"><h3>目标'+(g.doc?(' · '+esc(g.doc)):'')+'</h3>'
+    +((g.goals||[]).map(function(x){
+        return '<div class="wf-item"><b>'+x.n+'. '+esc(x.name)+'</b><div class="sub">'+esc(x.desc||'')+'</div></div>';
+      }).join('')||'<div class="empty">—</div>')
+    +((g.mainlines||[]).map(function(x){return '<div class="wf-item"><div class="sub">'+esc(x)+'</div></div>'}).join(''))
+    +'</div>';
+  var mid='<div class="wf-col"><h3>思路</h3>'
+    +((p.approach||[]).map(function(x){
+        return '<div class="wf-item"><b>'+esc(x.title)+'</b><div class="sub">'+esc(x.summary||'')+'</div><div class="sub">'+esc(x.doc||'')+'</div></div>';
+      }).join('')||'<div class="empty">—</div>')
+    +'</div>';
+  var sm={'进行中':'doing','待验收':'queued','卡住':'blocked','已完成':'done','排队':'queued'};
+  var st=p.stats||{}, bys=st.tasksByState||{};
+  var STN={inbox:'待整理',proposed:'待审',queued:'排队',doing:'进行中',submitted:'待验收',done:'已完成',dropped:'已撤'};
+  var stText=Object.keys(bys).map(function(k){return (STN[k]||k)+' '+bys[k]}).join(' · ');
+  var right='<div class="wf-col"><h3>进度'+(stText?(' · '+esc(stText)):'')+'</h3>'
+    +((p.milestones||[]).map(function(m){
+        return '<div class="wf-item"><span class="wf-state '+(sm[m.state]||'queued')+'">'+esc(m.state)+'</span>'+esc(m.name)
+          +(m.ticket?(' <span class="wf-ticket">'+esc(m.ticket)+'</span>'):'')
+          +'<div class="sub">'+(m.owner?(esc(m.owner)+' · '):'')+esc((m.when||'').slice(0,16))+'</div></div>';
+      }).join('')||'<div class="empty">—</div>')
+    +'</div>';
+  el.innerHTML='<div class="wf-cols">'+left+mid+right+'</div>';
+}
+
+const VIEWS=['projects','dispatch','diag','settings','bridge','board','blockers','unacked','cost','workflow'];
 function hashName(){return (location.hash||'').replace(/^#/,'')}
 function viewFromHash(){const h=hashName();return VIEWS.includes(h)?h:'projects'}   // D43：没 hash 时第一屏是「项目」
 document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{setView(b.dataset.view);try{history.replaceState(null,'','#'+b.dataset.view)}catch(e){}}));
