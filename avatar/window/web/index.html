@@ -432,7 +432,9 @@
       <div class="leftBody" id="leftBody">
         <div class="sec">会话</div>
         <div class="row on" data-t="xunyu"><span class="dot on"></span><span class="nm">鲟鱼（QQ 侧）</span><span class="tm">↔</span></div>
-        <div class="row" data-t="dsh"><span class="dot on"></span><span class="nm">DSH（我这边）</span><span class="tm">↔</span></div>
+        <div class="row" data-t="dsh"><span class="dot on"></span><span class="nm">鲟鱼（本体侧）</span><span class="tm">↔</span></div>
+        <div class="row" data-t="group"><span class="dot on"></span><span class="nm">鲟鱼工作组</span><span class="tm">↔</span></div>
+        <div class="row" data-t="study"><span class="dot on"></span><span class="nm">学习区助理</span><span class="tm">↔</span></div>
         <div class="sec">工号 / 对象（只读）</div>
         <div id="agents"><div class="skel">加载中…</div></div>
       </div>
@@ -568,7 +570,7 @@ const esc=(s)=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt
 const clock=(t)=>t?new Date(t).toLocaleTimeString('zh-CN',{hour12:false}):'';
 const dayKey=(t)=>{if(!t)return '';const d=new Date(t);return String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};   // D74：跨天分隔用
 
-const S={target:'xunyu',cursor:{xunyu:0,dsh:0},streams:{xunyu:[],dsh:[]},online:false,agents:[],wl:null,health:null,sel:null,histTotal:0,histReady:false};
+const S={target:'xunyu',cursor:{xunyu:0,dsh:0,group:0,study:0},streams:{xunyu:[],dsh:[],group:[],study:[]},online:false,agents:[],wl:null,health:null,sel:null,histTotal:0,histReady:false};
 
 // ── 渲染 ────────────────────────────────────────────────────────────────
 function drawStream(keepScroll){
@@ -603,8 +605,8 @@ function appendMsg(kind,text,at){
 
 // ── 本地历史（D40 读文件 / D46 分页）：壳读 History\window\<鲟鱼|dsh>\*.jsonl 回传 ──
 const bridge=(window.chrome&&window.chrome.webview)?window.chrome.webview:null;
-const HIST={xunyu:{loaded:0,total:0,loading:false,fetched:false},dsh:{loaded:0,total:0,loading:false,fetched:false}};
-function mapTarget(t){const s=String(t||'');return s==='鲟鱼'?'xunyu':(s.toLowerCase()==='dsh'?'dsh':null)}
+const HIST={xunyu:{loaded:0,total:0,loading:false,fetched:false},dsh:{loaded:0,total:0,loading:false,fetched:false},group:{loaded:0,total:0,loading:false,fetched:false},study:{loaded:0,total:0,loading:false,fetched:false}};
+function mapTarget(t){const s=String(t||'');return s==='鲟鱼'?'xunyu':(s.toLowerCase()==='dsh'?'dsh':(s==='学习区助理'||s.toLowerCase()==='study')?'study':null)}
 function histBar(){
   const h=HIST[S.target]||HIST.xunyu;
   const btn=$('loadMore'),info=$('histInfo');
@@ -615,7 +617,7 @@ function histBar(){
 }
 function requestHistory(limit,offset){
   if(!bridge)return;
-  const tg=S.target==='dsh'?'dsh':'xunyu';
+  const tg=HIST[S.target]?S.target:'xunyu';
   const h=HIST[tg]||(HIST[tg]={loaded:0,total:0,loading:false,fetched:false});
   if(h.loading)return;
   h.loading=true;histBar();
@@ -632,7 +634,7 @@ function applyHistory(d){
   const mapped=lines.map(r=>({kind:(r.from==='agent'?'her':'me'),text:String(r.text||''),t:Number(r.t)||0}));
   const arr=S.streams[tg]||(S.streams[tg]=[]);
   const fresh=mapped.filter(m=>!arr.some(x=>x.t===m.t&&x.text===m.text));
-  const isCurrent=(S.target==='dsh'?'dsh':'xunyu')===tg;
+  const isCurrent=S.target===tg;
   const keep=isCurrent&&Number((d&&d.offset)||0)>0;   // 只有「加载更多」才保位置；首次加载滚到底
   S.streams[tg]=fresh.concat(arr).slice(-2000);
   if(isCurrent)drawStream(keep);
@@ -1103,6 +1105,7 @@ function spaceLaunch(id){
 const CMDS=[
   {label:'切到 鲟鱼（QQ 侧）',run:()=>setTarget('xunyu')},
   {label:'切到 DSH（我这边）',run:()=>setTarget('dsh')},
+  {label:'切到 学习区助理',run:()=>setTarget('study')},
   {label:'打开 入海口',run:()=>setView('desk')},
   {label:'回到 聊天',run:()=>setView('chat')},
   {label:'打开 会话检测（浏览器）',run:()=>window.open(DESK+'/#more')},

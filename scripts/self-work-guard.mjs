@@ -22,6 +22,28 @@ const PROJECTS = {
     root: 'E:/DSH-WeChat/PengYan_Assistant',
     dirs: ['窗口', '脚本', '档案', '索引'],
   },
+  // WG-911：本部实际动手面（顺序按风险从低到高）
+  study: {
+    root: 'E:/DeepFish/study',
+    dirs: ['脚本', '复习'],
+    exclude: ['node_modules', '数据', 'tmp', 'logs', '*.bak-*'],
+  },
+  workdesk: {
+    root: 'E:/DSH_workspace',
+    dirs: ['scripts', 'tools'],
+    exclude: ['node_modules', 'logs', 'tmp', 'backup', '归档', 'records', '交接稿归档', '*.bak-*', 'self-work-guard.mjs'],
+  },
+  bridge: {
+    root: 'E:/DeepFish/qq-bridge-0.2.1-r1/qq-bridge-0.2.1-r1',
+    dirs: ['src', 'public'],
+    files: ['config.json'],
+    exclude: ['node_modules', 'state', 'logs', '*.bak-*'],
+  },
+  workgroup: {
+    root: 'E:/DeepFish/Xunyu',
+    dirs: ['roles', 'scripts', 'tools'],
+    exclude: ['memory', '数据', 'tmp', 'logs', '*.bak-*'],
+  },
 };
 
 const WINDOW_MS = 30 * 60 * 1000;
@@ -56,8 +78,11 @@ function lastActive() {
     rows = fs.readFileSync(LEDGER, 'utf8').split(/\r?\n/).filter(Boolean)
       .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   } catch { return out; }
+  // WG-911：state/accepted 事件不带 project，只能按票号反查 add 事件里的项目
+  const projOf = {};
+  for (const r of rows) if (r.op === 'add' && r.id && r.project) projOf[r.id] = r.project;
   for (const r of rows) {
-    const prj = r.project;
+    const prj = r.project || projOf[r.id];
     if (!prj || !PROJECTS[prj]) continue;
     const isActive = r.op === 'accepted'
       || (r.op === 'state' && ['doing', 'submitted', 'done'].includes(r.state));
@@ -68,13 +93,29 @@ function lastActive() {
   return out;
 }
 
-function walk(dir) {
+function globMatch(name, pat) {
+  if (!pat.includes('*')) return name === pat;
+  const re = new RegExp('^' + pat.split('*').map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+  return re.test(name);
+}
+function isExcluded(ex, p) {
+  if (!ex || !ex.length) return false;
+  const parts = String(p).replace(/\\/g, '/').split('/');
+  const base = parts[parts.length - 1];
+  for (const pat of ex) {
+    if (base === pat || globMatch(base, pat)) return true;
+    if (parts.some((s) => s === pat || globMatch(s, pat))) return true;
+  }
+  return false;
+}
+function walk(dir, ex) {
   const out = [];
   let ents = [];
   try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of ents) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) out.push(...walk(p));
+    if (isExcluded(ex, p)) continue;
+    if (e.isDirectory()) out.push(...walk(p, ex));
     else out.push(p);
   }
   return out;
@@ -91,7 +132,10 @@ function scan() {
   const summary = [];
 
   for (const [pid, cfg] of Object.entries(PROJECTS)) {
-    const files = cfg.dirs.flatMap((d) => walk(path.join(cfg.root, d)));
+    const files = [
+      ...cfg.dirs.flatMap((d) => walk(path.join(cfg.root, d), cfg.exclude || [])),
+      ...(cfg.files || []).map((f) => path.join(cfg.root, f)),
+    ].filter((f) => !isExcluded(cfg.exclude || [], f));
     const recent = files.map((f) => {
       let st;
       try { st = fs.statSync(f); } catch { return null; }
@@ -116,7 +160,21 @@ function scan() {
 function runOnce() {
   const r = scan();
   if (r.violations.length) {
-    fs.appendFileSync(VIOL, JSON.stringify({ at: r.at, count: r.violations.length, items: r.violations }) + '\n', 'utf8');
+    // WG-912：同一 file+at 只记一次，避免每 5 分钟把同一批旧违规重复追加
+    const seen = new Set();
+    try {
+      for (const line of fs.readFileSync(VIOL, 'utf8').split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const j = JSON.parse(line);
+          for (const it of j.items || []) seen.add(it.file + '|' + Math.round(Number(it.at) || 0));
+        } catch { /* 跳过坏行 */ }
+      }
+    } catch { /* 文件不存在 */ }
+    const fresh = r.violations.filter((v) => !seen.has(v.file + '|' + Math.round(Number(v.at) || 0)));
+    if (fresh.length) {
+      fs.appendFileSync(VIOL, JSON.stringify({ at: r.at, count: fresh.length, items: fresh }) + '\n', 'utf8');
+    }
   }
   if (asJson) {
     console.log(JSON.stringify(r, null, 1));

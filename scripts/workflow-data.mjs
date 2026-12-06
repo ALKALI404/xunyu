@@ -1,4 +1,4 @@
-// scripts/workflow-data.mjs —— 工作台「工作流」聚合接口（只读、零 token、30 秒缓存）
+﻿// scripts/workflow-data.mjs —— 工作台「工作流」聚合接口（只读、零 token、30 秒缓存）
 //
 // 为什么单独成一个模块：
 //   「谁在干什么 / 有哪些技能 / 谁在什么时间做了什么 / 目标与做到哪」这四份数据，
@@ -273,8 +273,12 @@ function buildAgents(sessions, { roster, tasks, budget, now, windowMs, includeAl
         lastResponse: lastTurn ? clip(lastTurn.response, 100) : null,
         turns: outline.length,
 
-        // 深链：DSH GUI 的会话路由还没确认，先留 null，别编一个点不开的链接
+        // 深链：2026-12-06 核实完毕 —— DSH Web GUI 没有会话级 URL，所以给不出能点开的链接。
+        //   证据：web 前端只有 index/vendor 两个包，主包里 pushState / pathname / location.hash
+        //   一个都没有；桌壳也没注册 dsh: 协议处理器（只有调试用的假文档 URL）。
+        // 不编假链接：留 null + 写明原因，页面据此显示"无深链"，而不是一个点了没反应的按钮。
         deepLink: null,
+        deepLinkReason: 'dsh-web-gui-has-no-session-url',
         lastSeen: iso(stamp)
       };
     });

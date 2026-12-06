@@ -1,4 +1,4 @@
-// scripts/workflow-selfcheck.mjs —— 工作流可视化的自检（方案 §三.3）
+﻿// scripts/workflow-selfcheck.mjs —— 工作流可视化的自检（方案 §三.3）
 //
 // 干什么：把 /api/workflow 当成一次真实调用打一遍，逐项检查「该有东西的地方有没有东西」。
 // 为什么不用单测：这一页的价值全在**接上真数据**；字段对不对不重要，空不空才要命。
@@ -98,6 +98,11 @@ for (const a of agents) {
   }
 }
 check('每张卡必填字段齐', missing.length === 0, missing.length ? '缺：' + missing.slice(0, 8).join(', ') : `${agents.length} 张全齐`);
+
+// 深链：给不出链接是能力问题，但**必须表态** —— 要么给一个能点开的链接，要么写清为什么没有。
+// 不许留一个字段悄悄缺了（11-23→12-06 之间就是靠"留 null 不解释"含糊过去的）。
+const vagueLink = agents.filter((a) => !('deepLink' in a) || (a.deepLink === null && !a.deepLinkReason));
+check('深链状态明确', vagueLink.length === 0, vagueLink.length ? `${vagueLink.length} 张既没链接也没原因` : 'null 均带原因');
 
 const withContext = agents.filter((a) => a.context && Number(a.context.tokens) > 0);
 check('上下文占用可读', withContext.length > 0, `${withContext.length}/${agents.length} 张有 tokens`);

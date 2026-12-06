@@ -104,8 +104,10 @@ const withConsole = (p, ct = consoleToken) => p + (p.includes('?') ? '&' : '?') 
 // 2026-10-25 实测：重启时把 cursor 归零，会把会话里已有的回复整段重投一遍，
 // 同一句话连发两三次就会被 QQ 判刷屏限流。宁可漏一小段，不重放。
 const targets = {
-  xunyu: { label: '鲟鱼', sessionId: null, cursor: 0, error: '', skipHistory: true },
-  dsh: { label: 'DSH', sessionId: null, cursor: 0, error: '', skipHistory: true }
+  xunyu: { label: '鲟鱼（QQ侧）', sessionId: null, cursor: 0, error: '', skipHistory: true },
+  dsh: { label: '鲟鱼（本体侧）', sessionId: null, cursor: 0, error: '', skipHistory: true },
+  group: { label: '鲟鱼工作组', sessionId: null, cursor: 0, error: '', skipHistory: true },
+  study: { label: '学习区助理', sessionId: null, cursor: 0, error: '', skipHistory: true }
 };
 
 // 本体会话登记（create-body-session.mjs 写入）。有它就优先用这个 id，
@@ -113,8 +115,9 @@ const targets = {
 const OWNER_FILE = 'E:\\DeepFish\\avatar\\state\\owner-session.json';
 const ownerReg = readJson(OWNER_FILE, null);
 if (ownerReg?.sessionId) {
-  targets.xunyu.sessionId = String(ownerReg.sessionId);
-  console.log(`[relay] 本体已登记：${ownerReg.sessionId}（cwd=${ownerReg.cwd ?? '?'}，preset=${ownerReg.preset ?? '?'}）`);
+  // 2026-12-06：本体登记改挂 dsh（本体侧），xunyu 留给 QQ 侧（pins 写死的 3a834393）
+  targets.dsh.sessionId = String(ownerReg.sessionId);
+  console.log(`[relay] 本体已登记：${ownerReg.sessionId} → dsh（cwd=${ownerReg.cwd ?? '?'}，preset=${ownerReg.preset ?? '?'}）`);
 }
 
 const GONE_RE = /找不到会话|会话不存在|session[-_ ]?not[-_ ]?found|invalid session|已失效|已归档/i;
@@ -580,7 +583,8 @@ const server = http.createServer((req, res) => {
     const finish = (body) => {
       const text = String(body.text ?? url.searchParams.get('text') ?? '').replace(/\s*\n+\s*/g, ' ').trim();
       if (!text) return send(400, { ok: false, error: 'text 不能为空' });
-      const target = String(body.target ?? url.searchParams.get('target') ?? '') === 'dsh' ? 'dsh' : 'xunyu';
+      const _want = String(body.target ?? url.searchParams.get('target') ?? '');
+      const target = targets[_want] ? _want : 'xunyu';
       const record = body.record === true || body.record === 1 || body.record === '1' || url.searchParams.get('record') === '1';
       const rec = addLine(target, 'agent', text.slice(0, 500), null, { noHistory: !record });
       log(`[气泡] ${target}${record ? '（入历史）' : ''}：${text.slice(0, 60)}`);
@@ -604,7 +608,7 @@ const server = http.createServer((req, res) => {
       try {
         const body = JSON.parse(raw);
         text = String(body.text ?? '').trim();
-        if (body.target === 'dsh' || body.target === 'xunyu') target = body.target;
+        if (typeof body.target === 'string' && targets[body.target]) target = body.target;
       } catch {}
       if (!text) return send(400, { ok: false, error: 'text 不能为空' });
       if (!token) return send(503, { ok: false, error: '桥接还没给令牌' });
@@ -621,7 +625,8 @@ const server = http.createServer((req, res) => {
         // 不触发「唤醒鲟鱼QQ 转述」——那是 QQ 私聊链路的动作，不该由窗口消息触发。
         // dsh 目标若在 targets.json 里固定了会话，就用它；否则交给桥接 auto 解析。
         const pins = readPins();
-        if (target === 'dsh' && !explicit && pins.dsh) explicit = String(pins.dsh);
+        // URG-003：pin 优先于本体登记；登记写了但 pin 不对 = 静默串线（改 pin 后必须重启 9334）
+        if (!explicit && pins[target]) explicit = String(pins[target]);
         // origin=relay：告诉桥接这是窗口里的正常对话，不要套 QQ 喊话的复述确认协议。
         const payload = explicit
           ? { key, target: explicit, message: text, silent: true, origin: 'relay' }
@@ -643,7 +648,7 @@ const server = http.createServer((req, res) => {
           targets[target].skipHistory = true;
         }
         // 记住这次跟随的结果：下次重启自恢复直接照它绑，不用等第一条消息
-        if (target === 'dsh' && targets[target].sessionId) writePins({ dsh: targets[target].sessionId });
+        if (targets[target].sessionId) writePins({ [target]: targets[target].sessionId });
         return send(200, { ok: true, target, sessionId: targets[target].sessionId });
       } catch (error) {
         return send(502, { ok: false, error: String(error?.message ?? error) });
@@ -705,7 +710,7 @@ const server = http.createServer((req, res) => {
     req.on('end', async () => {
       let body = {};
       try { body = JSON.parse(stripBom(raw || '{}')); } catch {}
-      const target = body.target === 'xunyu' ? 'xunyu' : 'dsh';
+      const target = (typeof body.target === 'string' && targets[body.target]) ? body.target : 'xunyu';
       const sessionId = String(body.sessionId ?? '').trim();
       if (!/^session-[0-9a-z-]{8,}$/i.test(sessionId)) return send(400, { ok: false, error: 'sessionId 不合法' });
       try {
@@ -716,7 +721,7 @@ const server = http.createServer((req, res) => {
         t.error = '';
         t.cursor = 0;
         t.skipHistory = true;
-        const pinned = target === 'dsh' ? writePins({ dsh: sessionId }) : false;
+        const pinned = writePins({ [target]: sessionId });
         log(`[换绑] ${target} → ${sessionId}（已绑定；游标归零并跳过历史${target === 'dsh' ? '；已写 targets.json' : ''}）`);
         return send(200, { ok: true, target, sessionId, pinned });
       } catch (e) {
@@ -751,4 +756,6 @@ server.listen(PORT, '127.0.0.1', () => {
   }
   pollTarget('xunyu');
   pollTarget('dsh');
+  pollTarget('group');
+  pollTarget('study');
 });
