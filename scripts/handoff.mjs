@@ -142,13 +142,14 @@ async function httpJson(url, ms = 4000) {
   } finally { clearTimeout(t); }
 }
 
-/** 让中继把「窗口目标」切到某个会话（不重启中继；换绑后它只推游标、不重投旧回复） */
-async function relayRebind(sessionId) {
+/** 让中继把指定线（dsh=本体 / group=工号）切到某个会话（不重启中继；只推游标、不重投旧回复） */
+async function relayRebind(sessionId, line) {
+  if (line !== 'dsh' && line !== 'group') throw new Error(`relayRebind 的 line 只能是 dsh/group，收到「${line}」`);
   try {
     const r = await fetch(`${RELAY}/rebind`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ target: 'dsh', sessionId }),
+      body: JSON.stringify({ target: line, sessionId }),
       signal: AbortSignal.timeout(8000),
     });
     const data = await r.json().catch(() => null);
@@ -158,10 +159,13 @@ async function relayRebind(sessionId) {
   }
 }
 
-/** 中继现在把窗口绑在哪个会话上 */
-async function relayWindowTarget() {
+/** dsh / group 两条线当前的绑定，归档守卫要一起看 */
+async function relayLineTargets() {
   const h = await httpJson(`${RELAY}/health`);
-  return h?.targets?.dsh?.sessionId ?? null;
+  return {
+    dsh: h?.targets?.dsh?.sessionId ?? null,
+    group: h?.targets?.group?.sessionId ?? null,
+  };
 }
 
 // ───────────────────────────── 采集：服务现状 ─────────────────────────────
@@ -783,12 +787,14 @@ async function cmdNew(argv) {
   if (rehearsal) {
     console.log(C.yellow('演练：跳过换绑（窗口目标保持不动）'));
   } else {
-    const rb = await relayRebind(sessionId);
+    // URG-005：本体换代换 dsh、工号换代换 group；dsh 永远指本体，跨世代不变
+    const line = who === '本体' ? 'dsh' : 'group';
+    const rb = await relayRebind(sessionId, line);
     if (rb.data?.ok) {
-      console.log(C.green('窗口目标已切到新会话（targets.json 已写，重启也不会丢）'));
+      console.log(C.green(`窗口目标已切到 ${line} 线（${sessionId}；targets.json 已写，重启也不会丢）`));
     } else {
-      console.log(C.yellow(`⚠ 窗口目标没切成功：${rb.data?.error ?? `HTTP ${rb.status}`}`));
-      console.log(C.dim('  新会话已经建好，稍后可手动重试：node handoff.mjs rebind ' + sessionId));
+      console.log(C.yellow(`⚠ ${line} 线换绑没成功：${rb.data?.error ?? `HTTP ${rb.status}`}`));
+      console.log(C.dim(`  新会话已经建好，稍后可手动重试：node handoff.mjs rebind ${sessionId} --line ${line}`));
     }
   }
 
@@ -921,11 +927,13 @@ async function cmdArchive(argv) {
   const sessions = await listSessions(api);
   const byId = new Map(sessions.map((s) => [s.sessionId, s]));
 
-  // 保护：别归档窗口当前连着的会话——归档后中继会立刻「会话失效」，窗口就哑了。
-  const currentWindow = await relayWindowTarget();
+  // 保护：别归档任一已绑定线（dsh 本体 / group 工号）当前连着的会话——归档后中继会立刻「会话失效」，窗口就哑了。
+  const lineTargets = await relayLineTargets();
   for (const id of targets) {
-    if (currentWindow && id === currentWindow) {
-      throw new Error(`不能归档 ${id}：它正是窗口当前连着的会话。先 node handoff.mjs new（会顺带换绑），或 handoff.mjs rebind <会话id>`);
+    for (const line of ['dsh', 'group']) {
+      if (lineTargets[line] && id === lineTargets[line]) {
+        throw new Error(`不能归档 ${id}：它正是窗口当前连着的 ${line} 线会话。先 node handoff.mjs new（会按 who 换绑对应线），或 handoff.mjs rebind <会话id> --line ${line}`);
+      }
     }
   }
 
@@ -994,10 +1002,15 @@ async function cmdArchive(argv) {
 
 async function cmdRebind(argv) {
   const id = argv.find((a) => /^session-/.test(a));
-  if (!id) throw new Error('用法：node handoff.mjs rebind <sessionId>');
-  const r = await relayRebind(id);
-  if (!r.data?.ok) throw new Error(`换绑失败：${r.data?.error ?? `HTTP ${r.status}`}`);
-  console.log(C.green(`窗口目标已切到 ${id}`) + C.dim('（中继只推游标、不重投旧回复；targets.json 已写，重启也不丢）'));
+  if (!id) throw new Error('用法：node handoff.mjs rebind <sessionId> --line dsh|group');
+  const line = argOf(argv, '--line');
+  if (line !== 'dsh' && line !== 'group') {
+    console.error('用法：node handoff.mjs rebind <sessionId> --line dsh|group（--line 必填：dsh=本体，group=工号；不猜默认线）');
+    process.exit(2);
+  }
+  const r = await relayRebind(id, line);
+  if (!r.data?.ok) throw new Error(`换绑 ${line} 线失败：${r.data?.error ?? `HTTP ${r.status}`}`);
+  console.log(C.green(`窗口目标已切到 ${line} 线：${id}`) + C.dim('（中继只推游标、不重投旧回复；targets.json 已写，重启也不丢）'));
   console.log('');
 }
 
@@ -1111,7 +1124,7 @@ async function main() {
         --dry             只预览首条消息，不真的建会话
   node handoff.mjs archive <id> [--yes]      归档旧会话（默认演练）
   node handoff.mjs archive --pending [--yes] 归档所有登记的待归档会话
-  node handoff.mjs rebind <id>               把窗口目标切到别的会话（不重启中继）
+  node handoff.mjs rebind <id> --line dsh|group  把指定线切到该会话（不重启中继）
   node handoff.mjs unarchive <id> [--yes]    恢复归档
   node handoff.mjs remind                    再打一遍归档提醒
 `);
