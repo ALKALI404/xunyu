@@ -1529,6 +1529,15 @@ async function handle(req, res) {
     return;
   }
 
+  // WS-034：内存看板（独立页 + GET /api/mem）。采样器住在工作台进程内（scripts\routes\mem.mjs）。
+  // **挂在取会话之前**：本接口不等 sessions/list，页面 5s 轮询不会被 2.5s 的 RPC 拖住；
+  // 会话只在采样器后台给 DSH 宿主进程算一句旁注时用。契约见 state\tasks\WS-034.md。
+  if (route === '/api/mem') {
+    const { handleMem } = await import('./routes/mem.mjs');
+    const r = await handleMem({ route, method: req.method, url, deps: { sessions: () => listSessions() } });
+    if (r) { sendJson(res, r.status, r.body); return; }
+  }
+
   // WS-010：调度器状态与手工触发（进程内跑，不再靠计划任务）
   if (route === '/api/scheduler/status') {
     if (req.method === 'POST') {
@@ -2411,6 +2420,46 @@ ${shellTokenCss()}
   .wf-state.doing{background:var(--purple);color:#fff} .wf-state.done{background:var(--ok);color:#fff}
   .wf-state.blocked{background:var(--bad);color:#fff} .wf-state.queued{background:var(--panel2);color:var(--dim)}
   .wf-bounds{margin-top:16px;font-size:11.5px;color:var(--weak);line-height:1.65}
+  /* WS-034：内存看板（只读）。环形用 conic-gradient、堆叠条用 CSS、折线手写 SVG，零依赖。 */
+  .mem-h{margin-bottom:8px}
+  .mem-h.warn{color:var(--warn)} .mem-h.bad{color:var(--bad)}
+  .mem-h.warn .count,.mem-h.bad .count{color:inherit;opacity:.75}
+  .mem-stale{padding:7px 10px;border:1px solid var(--warn);background:var(--panel2);color:var(--warn);border-radius:6px;margin-bottom:10px;font-size:12.5px}
+  .mem-top{display:grid;grid-template-columns:260px 1fr;gap:18px;align-items:center;margin-bottom:14px}
+  @media(max-width:820px){.mem-top{grid-template-columns:1fr}}
+  .mem-rings{position:relative;width:230px;height:230px;margin:0 auto}
+  .mem-ring{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border-radius:50%}
+  .mem-ring.outer{width:230px;height:230px;-webkit-mask:radial-gradient(circle,transparent 0 73%,#000 74%);mask:radial-gradient(circle,transparent 0 73%,#000 74%)}
+  .mem-ring.inner{width:146px;height:146px;-webkit-mask:radial-gradient(circle,transparent 0 64%,#000 65%);mask:radial-gradient(circle,transparent 0 64%,#000 65%)}
+  .mem-ring-txt{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;line-height:1.3;font-variant-numeric:tabular-nums;width:130px}
+  .mem-ring-txt b{display:block;font-size:23px;font-weight:600}
+  .mem-ring-txt span{display:block;font-size:11.5px;color:var(--dim)}
+  .mem-kpis{display:flex;flex-wrap:wrap;gap:8px}
+  .mem-kpi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 11px;min-width:96px}
+  .mem-kpi .k{font-size:11.5px;color:var(--dim)} .mem-kpi .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+  .mem-headline{font-size:15px;font-weight:600;line-height:1.55;margin:0 0 10px}
+  .mem-bar{display:flex;height:10px;border-radius:5px;overflow:hidden;background:var(--panel2);margin:6px 0 8px}
+  .mem-bar i{display:block;height:100%}
+  .mem-legend{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+  .mem-pill{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 9px;border:1px solid var(--line);border-radius:999px;background:var(--glass-hi);cursor:pointer;color:var(--dim)}
+  .mem-pill:hover{background:var(--panel2)}
+  .mem-pill .dot{width:8px;height:8px;border-radius:50%;flex:none}
+  .mem-pill b{color:var(--fg);font-weight:600}
+  .mem-groups details.mem-grp{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-bottom:8px;padding:0 10px}
+  .mem-groups summary{cursor:pointer;padding:8px 0;font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .mem-groups summary .dot{width:9px;height:9px;border-radius:50%;flex:none}
+  .mem-groups summary .num{color:var(--dim);font-size:12px}
+  .mem-tbl{width:100%;border-collapse:collapse;font-size:12px;margin:2px 0 8px}
+  .mem-tbl th{text-align:left;color:var(--weak);font-weight:500;padding:3px 6px;border-bottom:1px solid var(--line);font-size:11.5px}
+  .mem-tbl td{padding:3px 6px;border-bottom:1px dashed var(--line);vertical-align:top}
+  .mem-tbl td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .mem-tbl td.w{color:var(--dim);max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mem-rest{color:var(--weak);font-size:11.5px;padding:0 6px 8px}
+  .mem-hist{margin-top:14px}
+  .mem-hh{font-size:12.5px;color:var(--dim);margin-bottom:4px}
+  .mem-hist svg{width:100%;height:140px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+  .mem-foot{margin-top:14px;color:var(--weak);font-size:11.5px;line-height:1.6}
+  .mem-nodata{padding:60px 10px;text-align:center;color:var(--dim)}
 </style>
 
 </head>
@@ -2428,6 +2477,7 @@ ${shellTokenCss()}
     <button class="tab" data-view="unacked" title="派出去了、超过阈值还没有 accepted 回执的票（只在内存里算）">未回执 <span class="badge zero" id="b-unacked">0</span></button>
     <button class="tab" data-view="cost">花费</button>
     <button class="tab" data-view="workflow" title="工位墙 / 技能库 / 时间线 / 项目脉络（2026-11-23）">工作流</button>
+    <button class="tab" data-view="mem" title="整机 / 鲟鱼六组 / 进程 / 24h 折线（WS-034，只读）">内存</button>
   </nav>
   <span class="grow"></span>
   <span class="meta" id="meta">连接中…</span>
@@ -2487,6 +2537,23 @@ ${shellTokenCss()}
     <div id="wf-timeline" hidden></div>
     <div id="wf-project" hidden></div>
     <div class="wf-bounds" id="wf-bounds"></div>
+  </div>
+  <!-- WS-034：内存看板（只读）。数据全来自 /api/mem，本页只画不算；没有任何按钮/POST。 -->
+  <div class="view" id="view-mem" hidden>
+    <h2 class="mem-h ok" id="memTitle">内存 <span class="count" id="c-mem">读取中…</span></h2>
+    <div id="memStale" class="mem-stale" hidden></div>
+    <div class="mem-top">
+      <div class="mem-rings" id="memRings"></div>
+      <div class="mem-sum" id="memSum"></div>
+    </div>
+    <div class="mem-bar" id="memBar"></div>
+    <div class="mem-legend" id="memLegend"></div>
+    <div class="mem-groups" id="memGroups"></div>
+    <div class="mem-hist">
+      <div class="mem-hh" id="memHh">整机已用（MB） · 近 24 小时</div>
+      <svg id="memChart" viewBox="0 0 720 140" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="mem-foot">本页只读：只告诉你谁占多少，不杀进程。各组 MB 是进程私有提交之和（含已换出页），内环合计 ≈ 但不等于整机已用；工作集口径更大，仅作参考。</div>
   </div>
   <div class="view" id="view-dispatch" hidden>
     <h2>调度台 <span class="count" id="c-dispatch">读取中…</span></h2>
@@ -3913,6 +3980,7 @@ function setView(name){
   if(name==='settings')stEnter();
   if(name==='bridge')brEnter();
   if(name==='workflow')wfEnter();
+  if(name==='mem')memEnter();
   if(name==='projects'){
     if(lastProjects)renderProjects(lastProjects);
     j('/api/projects').then(d=>{lastProjects=d;renderProjects(d)}).catch(e=>{const el=document.getElementById('pj-list');if(el)el.innerHTML='<div class="empty" style="color:var(--bad)">读不到项目：'+esc(e.message)+'</div>'});
@@ -3954,6 +4022,7 @@ async function tick(){
     renderSend(r[r.length-2]);
     renderUnacked(r[r.length-1]);
     if(currentView==='cost'&&lastHealth)renderCost(lastHealth);
+    if(currentView==='mem'&&!document.hidden)memPoll();   // WS-034：内存页跟着 5s 走；页面隐藏停
     if(currentView==='dispatch'){   // WS-017：票与工人跟着 5s 走；服务灯/事件 15s 一次
       supRenderPeople();
       if(!SUP.at||Date.now()-SUP.at>=15000)supLoad();
@@ -4106,7 +4175,134 @@ function wfProject(d){
   el.innerHTML='<div class="wf-cols">'+left+mid+right+'</div>';
 }
 
-const VIEWS=['projects','dispatch','diag','settings','bridge','board','blockers','unacked','cost','workflow'];
+// ── 内存看板（WS-034）──────────────────────────────────────────────────────
+// 数据只来自 /api/mem（采样器住在工作台进程内）；本页只画不算。只读：没有按钮、没有 POST。
+var MEM=null,memBound=false,memBusy=false,memOpen={};
+var MEM_COLOR={core:'var(--accent)',bridge:'#5AA9A0',window:'#9B8AE6',qq:'#4CBF7A',system:'var(--weak)',other:'var(--line)'};
+function memG(mb){return mb==null?'—':(mb/1024).toFixed(1)+'G'}
+function memEnter(){memBind();memPoll()}
+function memBind(){
+  if(memBound)return;memBound=true;
+  var lg=document.getElementById('memLegend');
+  if(lg)lg.addEventListener('click',function(e){
+    var b=e.target.closest?e.target.closest('.mem-pill'):null;
+    if(!b||!b.dataset.k)return;
+    var d=document.querySelector('#memGroups details[data-k="'+b.dataset.k+'"]');
+    if(d){d.open=!d.open;d.scrollIntoView({block:'nearest'})}
+  });
+  var box=document.getElementById('memGroups');
+  if(box)box.addEventListener('toggle',function(e){
+    var d=e.target;
+    if(d&&d.tagName==='DETAILS'&&d.dataset.k)memOpen[d.dataset.k]=d.open;
+  },true);
+}
+async function memPoll(){
+  if(currentView!=='mem'||document.hidden||memBusy)return;
+  memBusy=true;
+  try{memRender(await j('/api/mem'))}
+  catch(e){
+    var s=document.getElementById('memStale');
+    if(s){s.hidden=false;s.textContent='读不到 /api/mem：'+e.message}
+  }finally{memBusy=false}
+}
+function memRender(d){
+  MEM=d;
+  var title=document.getElementById('memTitle'),cnt=document.getElementById('c-mem'),stale=document.getElementById('memStale');
+  var noData=!d||d.ok===false||!d.groups||!d.groups.length;
+  if(noData){
+    if(title)title.className='mem-h '+(d&&d.alerts?d.alerts.level:'ok');
+    if(cnt)cnt.textContent='无数据';
+    if(stale){stale.hidden=false;stale.textContent=(d&&(d.detail||d.error))||'采样器还没出第一帧（这里给 null，不显示 0）'}
+    var r0=document.getElementById('memRings');if(r0)r0.innerHTML='<div class="mem-nodata">无数据</div>';
+    ['memSum','memBar','memLegend','memGroups'].forEach(function(id){var el=document.getElementById(id);if(el)el.innerHTML=''});
+    memChart([]);
+    return;
+  }
+  var p=d.usedPct==null?0:Math.max(0,Math.min(100,Number(d.usedPct)));
+  var lvl=(d.alerts&&d.alerts.level)||'ok';
+  if(title)title.className='mem-h '+lvl;
+  var when='';
+  try{when=new Date(d.sampledAt).toLocaleTimeString('zh-CN',{hour12:false})}catch(e){when='—'}
+  if(cnt)cnt.textContent='采样于 '+when+(d.ageMs==null?'':' · '+Math.round(d.ageMs/1000)+'s 前')+(d.stale?' · 数据偏旧':'');
+  if(stale)stale.hidden=!d.stale;
+  if(stale&&d.stale)stale.textContent='采样器异常：数据停在 '+when+'（'+Math.round((d.ageMs||0)/1000)+'s 前），下面显示的是上一帧';
+
+  var groups=d.groups||[];
+  var from=0,stops=[];
+  ['core','bridge','window','qq'].forEach(function(k){
+    var g=null;
+    for(var i=0;i<groups.length;i++)if(groups[i].key===k){g=groups[i];break}
+    if(!g)return;
+    var w=Number(g.shareOfXunyu||0);if(!(w>0))return;
+    var to=from+w;
+    stops.push(MEM_COLOR[k]+' '+from.toFixed(2)+'% '+Math.max(from,to-0.6).toFixed(2)+'%');
+    stops.push('transparent '+Math.max(from,to-0.6).toFixed(2)+'% '+to.toFixed(2)+'%');
+    from=to;
+  });
+  var innerGrad=stops.length?('conic-gradient(from -90deg,'+stops.join(',')+')'):'conic-gradient(var(--line) 0 100%)';
+  var outerColor=lvl==='bad'?'var(--bad)':(lvl==='warn'?'var(--warn)':'var(--accent)');
+  var outer=outerColor+' 0 '+p.toFixed(1)+'%, var(--line) '+p.toFixed(1)+'% 100%';
+  var rr=document.getElementById('memRings');
+  if(rr)rr.innerHTML='<div class="mem-ring outer" style="background:conic-gradient('+outer+')"></div>'
+    +'<div class="mem-ring inner" style="background:'+innerGrad+'"></div>'
+    +'<div class="mem-ring-txt"><b>'+p.toFixed(1)+'%</b><span>'+memG(d.usedMB)+' / '+memG(d.totalMB)+'</span><span>鲟鱼这套 '+memG(d.xunyuMB)+'</span></div>';
+
+  var sum=document.getElementById('memSum');
+  if(sum){
+    var html='<div class="mem-headline">'+esc(d.headline||'—')+'</div><div class="mem-kpis">'
+      +'<div class="mem-kpi"><div class="k">整机已用</div><div class="v">'+p.toFixed(1)+'%</div></div>'
+      +'<div class="mem-kpi"><div class="k">已用 / 总量</div><div class="v">'+memG(d.usedMB)+' / '+memG(d.totalMB)+'</div></div>'
+      +'<div class="mem-kpi"><div class="k">鲟鱼这套</div><div class="v">'+memG(d.xunyuMB)+'</div></div>'
+      +'<div class="mem-kpi"><div class="k">占整机已用</div><div class="v">'+(d.xunyuPct==null?'—':d.xunyuPct+'%')+'</div></div>'
+      +'</div>';
+    if(d.alerts&&d.alerts.message)html+='<div class="mem-stale" style="margin-top:10px">'+esc(d.alerts.message)+'</div>';
+    sum.innerHTML=html;
+  }
+
+  var bar=document.getElementById('memBar');
+  if(bar)bar.innerHTML=groups.map(function(g){
+    return '<i style="width:'+(Number(g.pct)||0)+'%;background:'+MEM_COLOR[g.key]+'" title="'+esc(g.label)+' '+(Number(g.pct)||0)+'%"></i>';
+  }).join('');
+  var legend=document.getElementById('memLegend');
+  if(legend)legend.innerHTML=groups.map(function(g){
+    return '<button class="mem-pill" data-k="'+g.key+'" title="点击展开/收起这组进程"><span class="dot" style="background:'+MEM_COLOR[g.key]+'"></span><b>'+esc(g.label)+'</b>'+memG(g.mb)+' · '+(g.pct==null?'—':g.pct+'%')+'</button>';
+  }).join('');
+
+  var box=document.getElementById('memGroups');
+  if(box)box.innerHTML=groups.map(function(g){
+    var rows=(g.procs||[]).map(function(pr){
+      var portTag=(pr.ports&&pr.ports.length)?' <span style="color:var(--weak)">:'+pr.ports[0]+'</span>':'';
+      var note=pr.note||pr.cmd||'';
+      return '<tr><td class="n">'+pr.pid+'</td><td>'+esc(pr.name)+portTag+'</td><td class="n">'+pr.mb+'</td><td class="w" title="'+esc(note)+'">'+esc(note)+'</td></tr>';
+    }).join('');
+    var rest=g.restCount?('<div class="mem-rest">其余 '+g.restCount+' 个小进程 '+g.restMB+'MB</div>'):'';
+    return '<details class="mem-grp" data-k="'+g.key+'"'+(memOpen[g.key]?' open':'')+'>'
+      +'<summary><span class="dot" style="background:'+MEM_COLOR[g.key]+'"></span>'+esc(g.label)+' · <b>'+memG(g.mb)+'</b> · '+(g.pct==null?'—':g.pct+'%')+' · <span class="num">'+g.count+' 个进程</span></summary>'
+      +'<table class="mem-tbl"><thead><tr><th>PID</th><th>进程</th><th style="text-align:right">MB</th><th>备注</th></tr></thead><tbody>'+rows+'</tbody></table>'+rest+'</details>';
+  }).join('');
+  memChart(d.series||[]);
+}
+function memChart(series){
+  var svg=document.getElementById('memChart');if(!svg)return;
+  var pts=(series||[]).filter(function(s){return s&&Number.isFinite(s.usedMB)&&Number.isFinite(s.t)});
+  var hh=document.getElementById('memHh');
+  var spanH=pts.length>1?(pts[pts.length-1].t-pts[0].t)/3600000:0;
+  if(hh)hh.textContent='整机已用（MB） · '+(spanH>=23.5?'近 24 小时':(spanH<1?('现有 '+(pts.length>1?Math.max(1,Math.round(spanH*60)):0)+' 分钟数据'):('现有数据 '+spanH.toFixed(1)+' 小时')))+(spanH>=23.5?'':'（折线从上线开始累积）');
+  if(pts.length<2){svg.innerHTML='<text x="14" y="26" fill="var(--weak)" font-size="12">数据点还不够画线（刚上线，60s 一个点）</text>';return}
+  var W=720,H=140,PD=10;
+  var t0=pts[0].t,t1=pts[pts.length-1].t,v0=Infinity,v1=-Infinity;
+  pts.forEach(function(s){if(s.usedMB<v0)v0=s.usedMB;if(s.usedMB>v1)v1=s.usedMB});
+  if(v1-v0<64){var mid=(v0+v1)/2;v0=mid-32;v1=mid+32}
+  function X(t){return PD+(W-2*PD)*((t-t0)/Math.max(1,t1-t0))}
+  function Y(v){return H-PD-(H-2*PD)*((v-v0)/Math.max(1,v1-v0))}
+  var line=pts.map(function(s){return X(s.t).toFixed(1)+','+Y(s.usedMB).toFixed(1)}).join(' ');
+  var poly=line+' '+(W-PD)+','+(H-PD)+' '+PD+','+(H-PD);
+  svg.innerHTML='<polygon points="'+poly+'" fill="var(--accent)" opacity="0.07"></polygon>'
+    +'<polyline points="'+line+'" fill="none" stroke="var(--accent)" stroke-width="1.5"></polyline>'
+    +'<text x="'+(W-PD)+'" y="'+(H-3)+'" text-anchor="end" fill="var(--weak)" font-size="11">近 24h · 峰值 '+v1.toFixed(0)+'MB</text>';
+}
+
+const VIEWS=['projects','dispatch','diag','settings','bridge','board','blockers','unacked','cost','workflow','mem'];
 function hashName(){return (location.hash||'').replace(/^#/,'')}
 function viewFromHash(){const h=hashName();return VIEWS.includes(h)?h:'projects'}   // D43：没 hash 时第一屏是「项目」
 document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{setView(b.dataset.view);try{history.replaceState(null,'','#'+b.dataset.view)}catch(e){}}));
@@ -4179,6 +4375,13 @@ server.listen(PORT, '127.1.1.2', () => {
   } catch (e) {
     process.stdout.write(`[scheduler] start-failed ${String(e?.message ?? e)}\n`);
   }
+  // WS-034：内存采样器开机即起（页面不开也 30s 一帧，Q4）；WORKDESK_MEM_OFF=1 可关（验收用）。
+  import('./routes/mem.mjs')
+    .then(({ startSampler }) => {
+      const r = startSampler({ sessions: () => listSessions() });
+      process.stdout.write('[mem] sampler ' + (r.disabled ? 'disabled（WORKDESK_MEM_OFF=1）' : 'started（5s/30s，零 npm 依赖）') + '\n');
+    })
+    .catch((e) => process.stdout.write('[mem] start-failed ' + String(e?.message ?? e) + '\n'));
   // WS-028：QQ 文件通道登记 + 收件轮询（60s 一次；XUNYU_QQ_FILE_POLL=0 可关）
   // 这里用 then 不用 await：listen 的回调不是 async 函数。
   import('./routes/files.mjs')
